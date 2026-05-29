@@ -1,0 +1,50 @@
+name: regression-send-lark
+description: 发送飞书结构化 mention 消息触发 mvp-runner 回归测试
+version: 1.0.0
+
+inputs:
+  - name: bot
+    type: string
+    required: true
+    description: PMCLI 或 DEVCLI
+    enum: [PMCLI, DEVCLI]
+  - name: prompt
+    type: string
+    required: true
+    description: 不含 @bot 前缀的纯 prompt 内容
+  - name: tag
+    type: string
+    required: false
+    default: "ad-hoc"
+    description: 日志归档标签（step1 / step2 / step3 / smoke / ad-hoc）
+
+env:
+  - LARK_APP_ID
+  - LARK_APP_SECRET
+  - LARK_TEST_CHAT_ID
+  - LARK_BOT_OPEN_ID_PMCLI
+  - LARK_BOT_OPEN_ID_DEVCLI
+
+workdir: /workspace/mvp-runner
+
+steps:
+  - name: pre-check
+    run: |
+      test -f scripts/send-lark-msg.ts || { echo "send-lark-msg.ts missing"; exit 64; }
+      test -n "$LARK_APP_ID" || { echo "LARK_APP_ID missing"; exit 64; }
+      test -n "$LARK_TEST_CHAT_ID" || { echo "LARK_TEST_CHAT_ID missing"; exit 64; }
+      case "$bot" in PMCLI|DEVCLI) ;; *) echo "invalid bot: $bot"; exit 64;; esac
+
+  - name: send
+    run: |
+      LOG_DIR="comms/reports/regression-auto/$tag"
+      mkdir -p "$LOG_DIR"
+      LOG_FILE="$LOG_DIR/$(date +%Y%m%dT%H%M%S)-$bot.log"
+      npx tsx scripts/send-lark-msg.ts "$bot" "$prompt" 2>&1 | tee "$LOG_FILE"
+      echo "log saved at: $LOG_FILE"
+
+  - name: archive
+    run: |
+      git add comms/reports/regression-auto/$tag/ || true
+      git -c user.name=trae-solo -c user.email=trae-solo@local commit \
+        -m "chore(regression-auto): $tag $bot sent $(date -Iseconds)" || true

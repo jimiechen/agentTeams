@@ -1,40 +1,25 @@
-#!/usr/bin/env bash
-# Step 2 双任务并发：在 PMCLI 思考期间塞入 DEVCLI 干扰任务
-# 验证修复后：飞书收到的 PMCLI 回复必须是 PRD 摘要，而不是"现在几点"
+#!/bin/bash
+# 用途：Step 2 双任务并发回归测试触发器
+#       T+0  发 PMCLI 长任务
+#       T+5s 发 DEVCLI 干扰任务
+#       通过 chat-mutex 自然排队，验证任务隔离
 
-set -e
+set -euo pipefail
 cd "$(dirname "$0")/.."
 
-OUT=comms/reports/regression-2026-05-09/step2
-mkdir -p "$OUT"
+PROMPT_LONG="${PROMPT_LONG:-写一份 500 字的 PRD 摘要，主题是任务隔离漏洞修复，包含背景/方案/验收三段，每段 150 字以上}"
+PROMPT_SHORT="${PROMPT_SHORT:-现在几点}"
 
-PMCLI_PROMPT="写一份 500 字的 PRD 摘要，主题是任务隔离漏洞修复，需要包含背景、核心方案、验收标准三段，每段不少于 150 字"
-DEVCLI_PROMPT="现在几点"
+LOG_DIR="comms/reports/regression-auto/step2/$(date +%Y%m%dT%H%M%S)"
+mkdir -p "$LOG_DIR"
 
-echo "$PMCLI_PROMPT" > "$OUT/pmcli-prompt.txt"
-echo "$DEVCLI_PROMPT" > "$OUT/devcli-prompt.txt"
+echo "=== T+0 sending PMCLI long task ===" | tee -a "$LOG_DIR/run.log"
+npx tsx scripts/send-lark-msg.ts PMCLI "$PROMPT_LONG" 2>&1 | tee -a "$LOG_DIR/run.log"
 
-echo "[step2] launching PMCLI long task..."
-npx tsx scripts/inject-prompt.ts \
-  --task PMCLI \
-  --prompt "$PMCLI_PROMPT" \
-  --wait --timeout 240000 \
-  --trace-id step2-pmcli \
-  > "$OUT/pmcli-reply.txt" 2> "$OUT/pmcli-stderr.txt" &
-PMCLI_PID=$!
-
-# 给 PMCLI 5 秒进入 thinking 状态
+echo "=== sleeping 5s ===" | tee -a "$LOG_DIR/run.log"
 sleep 5
 
-echo "[step2] injecting DEVCLI distractor..."
-npx tsx scripts/inject-prompt.ts \
-  --task DEVCLI \
-  --prompt "$DEVCLI_PROMPT" \
-  --wait --timeout 30000 \
-  --trace-id step2-distractor \
-  > "$OUT/devcli-reply.txt" 2> "$OUT/devcli-stderr.txt" || true
+echo "=== T+5s sending DEVCLI interrupt ===" | tee -a "$LOG_DIR/run.log"
+npx tsx scripts/send-lark-msg.ts DEVCLI "$PROMPT_SHORT" 2>&1 | tee -a "$LOG_DIR/run.log"
 
-echo "[step2] waiting PMCLI to finish..."
-wait $PMCLI_PID || true
-
-echo "[step2] outputs in $OUT"
+echo "=== both messages sent, log at $LOG_DIR/run.log ===" | tee -a "$LOG_DIR/run.log"

@@ -184,6 +184,54 @@ export class LarkBot {
     }
   }
 
+  /**
+   * 发送带 @mention 的文本消息（使用飞书 at 对象格式）
+   * @param text 消息文本
+   * @param atUserIds 要 @ 的用户 open_id 列表
+   */
+  async sendTextWithMention(text: string, atUserIds: string[]): Promise<void> {
+    try {
+      this.logger?.logLarkEvent('send_text_with_mention', { textPreview: text.slice(0, 50), atUserCount: atUserIds.length });
+      
+      // 构建飞书 at 对象
+      const atObjects = atUserIds.map(userId => ({
+        tag: 'at' as const,
+        user_id: userId,
+      }));
+      
+      // 构建 post 消息内容（支持 at mention）
+      const content = {
+        zh_cn: {
+          title: '',
+          content: [[
+            ...atObjects,
+            { tag: 'text' as const, text: ' ' + text },
+          ]],
+        },
+      };
+      
+      await this.client.im.message.create({
+        params: { receive_id_type: 'chat_id' },
+        data: {
+          receive_id: this.chatId,
+          msg_type: 'post',
+          content: JSON.stringify(content),
+        },
+      });
+      log('Message with mention sent to chat %s', this.chatId);
+    } catch (err: any) {
+      const errorMsg = err?.msg || err?.message || 'unknown error';
+      log('Failed to send mention message to chat %s: %s', this.chatId, errorMsg);
+      this.logger?.error('Failed to send mention message', {
+        error: errorMsg,
+        chatId: this.chatId,
+        textPreview: text.slice(0, 50),
+      });
+      // 降级为普通文本发送
+      await this.sendText(text);
+    }
+  }
+
   /** 回复某条消息（引用回复，带上下文）。失败降级为 sendText。 */
   async reply(messageId: string, text: string): Promise<void> {
     try {

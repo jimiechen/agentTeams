@@ -289,7 +289,13 @@ export class MultiTaskRunner {
     });
 
     if (this.cfg.pmbot.ack_on_receive) {
-      await this.replyByKeyword(botKeyword, msg.messageId, `✅ ${wsDisplay}已收到 (${taskDisplay})，排队中…`);
+      // 使用工作空间对应的bot发送，并@mention原始发送者
+      const ackText = `✅ ${wsDisplay}已收到 (${taskDisplay})，排队中…`;
+      if (matchedWorkspace) {
+        await this.sendByWorkspaceWithMention(matchedWorkspace.name, ackText, [msg.senderId]);
+      } else {
+        await this.replyByKeyword(botKeyword, msg.messageId, ackText);
+      }
       logger?.logTaskLifecycle(runId, 'ack', { taskDisplay });
     }
 
@@ -300,7 +306,11 @@ export class MultiTaskRunner {
         logger?.logTaskLifecycle(runId, 'switch', { taskName: targetTaskName, slot: targetSlot });
 
         // 切换到目标slot
-        await this.sendByKeyword(botKeyword, `🔀 切换到 ${taskDisplay}…`);
+        if (matchedWorkspace) {
+          await this.sendByWorkspaceWithMention(matchedWorkspace.name, `🔀 切换到 ${taskDisplay}…`, [msg.senderId]);
+        } else {
+          await this.sendByKeyword(botKeyword, `🔀 切换到 ${taskDisplay}…`);
+        }
         await switchTask(this.cdp, targetSlot);
 
         // 注入Wiki Context（如果工作空间有wiki配置）
@@ -327,7 +337,11 @@ export class MultiTaskRunner {
 
         // 提交
         await submit(this.cdp);
-        await this.sendByKeyword(botKeyword, `📤 已提交，等待 AI 响应…`);
+        if (matchedWorkspace) {
+          await this.sendByWorkspaceWithMention(matchedWorkspace.name, `📤 已提交，等待 AI 响应…`, [msg.senderId]);
+        } else {
+          await this.sendByKeyword(botKeyword, `📤 已提交，等待 AI 响应…`);
+        }
         logger?.logTaskLifecycle(runId, 'submit', {});
 
         // 等待响应
@@ -385,42 +399,37 @@ export class MultiTaskRunner {
         // 同时保留旧的 persist 方式（兼容）
         this.persist(runId, parsed, response, duration, msg.senderId, targetTaskName, targetSlot);
 
-        // 发送结果到群聊（根据 reply_mode 决定）
+        // 发送结果到群聊（主动发送，不是回复，和真人发飞书一致）
         const replyMode = (this.cfg as any).lark?.reply_mode || 'post';
-        log('[%s] reply_mode=%s, sending reply...', runId, replyMode);
+        log('[%s] reply_mode=%s, sending result to group...', runId, replyMode);
+
+        // 构建结果摘要
+        const summary = extractSummary(response, 200);
+        const durationSec = Math.round(duration / 1000);
 
         if ((replyMode === 'card' || replyMode === 'hybrid') && this.docUploader) {
-          // 卡片模式：上传飞书 + 发送卡片
+          // 卡片模式：上传飞书 + 发送卡片到群聊
           try {
             const uploadResult = await this.docUploader.uploadMarkdown(localPath, relativePath);
             log('[%s] uploaded to lark: %s', runId, uploadResult.fileUrl);
 
-            // 发送卡片消息
-            const bot = this.bots.find(b => b.keyword === botKeyword);
-            if (bot) {
-              await bot.sendTaskCompleteCard(msg.messageId, {
-                runId,
-                taskName: targetTaskName || `slot #${targetSlot}`,
-                durationSec: Math.round(duration / 1000),
-                docUrl: uploadResult.fileUrl,
-                relativePath: uploadResult.relativePath,
-                summary: extractSummary(response, 200),
-                status: 'success',
-              });
-              log('[%s] card sent successfully', runId);
+            // 主动发送卡片消息到群聊（不是回复）
+            if (matchedWorkspace) {
+              const cardText = `✅ ${taskDisplay} 完成 (${durationSec}s)\n\n摘要：${summary}\n\n查看完整报告：${uploadResult.fileUrl}`;
+              await this.sendByWorkspaceWithMention(matchedWorkspace.name, cardText, [msg.senderId]);
+              log('[%s] card sent to group via workspace', runId);
             }
           } catch (uploadErr) {
             log('[%s] upload/card failed: %s', runId, (uploadErr as Error).message);
             if (replyMode === 'card') {
-              // card 模式不允许降级，报错
               throw uploadErr;
             }
-            // hybrid 模式降级到 post
-            await this.sendPostReply(botKeyword, msg.messageId, taskDisplay, response, duration, runId, localPath);
+            // hybrid 模式降级到主动发送文本
+            await this.sendResultToGroup(matchedWorkspace, botKeyword, msg.senderId, taskDisplay, response, duration, runId, localPath);
           }
         } else {
-          // post 模式（默认或降级）
-          await this.sendPostReply(botKeyword, msg.messageId, taskDisplay, response, duration, runId, localPath);
+          // post 模式：主动发送结果到群聊
+          await this.sendResultToGroup(matchedWorkspace, botKeyword, msg.senderId, taskDisplay, response, duration, runId, localPath);
         }
 
         log('[%s] done in %dms', runId, duration);
@@ -433,7 +442,12 @@ export class MultiTaskRunner {
         stack: (err as Error).stack,
         duration: Date.now() - startedAt,
       });
-      await this.replyByKeyword(botKeyword, msg.messageId, `❌ 执行失败：${errMsg}`);
+      // 使用工作空间对应的bot发送错误通知，并@mention原始发送者
+      if (matchedWorkspace) {
+        await this.sendByWorkspaceWithMention(matchedWorkspace.name, `❌ 执行失败：${errMsg}`, [msg.senderId]);
+      } else {
+        await this.replyByKeyword(botKeyword, msg.messageId, `❌ 执行失败：${errMsg}`);
+      }
       this.persist(runId, parsed, `<ERROR: ${errMsg}>`, Date.now() - startedAt, msg.senderId, targetTaskName, targetSlot);
     }
   };
@@ -483,6 +497,45 @@ export class MultiTaskRunner {
     }
   }
 
+  /** 主动发送结果到群聊（和真人发飞书一致） */
+  private async sendResultToGroup(
+    matchedWorkspace: WorkspaceConfig | null,
+    botKeyword: string,
+    senderId: string,
+    taskDisplay: string,
+    response: string,
+    duration: number,
+    runId: string,
+    localPath: string
+  ): Promise<void> {
+    const maxChars = this.cfg.pmbot.response_max_chars;
+    const durationSec = Math.round(duration / 1000);
+    
+    // 构建结果消息
+    const summary = extractSummary(response, 200);
+    let resultText = `✅ ${taskDisplay} 完成 (${durationSec}s)\n\n**摘要**\n${summary}`;
+    
+    // 如果响应不长，直接附加内容
+    if (response.length <= maxChars) {
+      resultText += `\n\n**详细内容**\n${response}`;
+    } else {
+      resultText += `\n\n（内容已截断，完整内容保存在 ${localPath}）`;
+    }
+
+    // 使用工作空间对应的bot主动发送到群聊，并@mention原始发送者
+    if (matchedWorkspace) {
+      await this.sendByWorkspaceWithMention(matchedWorkspace.name, resultText, [senderId]);
+      log('[%s] result sent to group via workspace with mention', runId);
+    } else {
+      // 降级：使用keyword查找bot发送
+      const bot = this.bots.find(b => b.keyword === botKeyword);
+      if (bot) {
+        await bot.sendTextWithMention(resultText, [senderId]);
+        log('[%s] result sent to group via bot keyword', runId);
+      }
+    }
+  }
+
   /** 根据keyword查找对应的bot并发送文本 */
   private async sendByKeyword(keyword: string, text: string): Promise<void> {
     const bot = this.bots.find(b => b.keyword === keyword);
@@ -490,6 +543,51 @@ export class MultiTaskRunner {
       log('Bot not found for keyword: %s', keyword);
       return;
     }
+    await bot.sendText(text);
+  }
+
+  /**
+   * 根据工作空间名称查找对应的bot并发送带mention的文本
+   * @param workspaceName 工作空间名称（如 'Wikibot'）
+   * @param text 消息文本
+   * @param atUserIds 要@的用户open_id列表
+   */
+  private async sendByWorkspaceWithMention(workspaceName: string, text: string, atUserIds: string[]): Promise<void> {
+    // 查找工作空间配置
+    const workspace = this.workspaces.find(w => w.name === workspaceName);
+    if (!workspace) {
+      log('Workspace not found: %s', workspaceName);
+      return;
+    }
+    
+    // 查找对应的bot（通过mentionKeyword匹配）
+    const bot = this.bots.find(b => b.keyword === workspace.mentionKeyword);
+    if (!bot) {
+      log('Bot not found for workspace: %s (keyword=%s)', workspaceName, workspace.mentionKeyword);
+      return;
+    }
+    
+    await bot.sendTextWithMention(text, atUserIds);
+  }
+
+  /**
+   * 根据工作空间名称发送纯文本消息
+   * @param workspaceName 工作空间名称（如 'Wikibot'）
+   * @param text 消息文本
+   */
+  private async sendByWorkspace(workspaceName: string, text: string): Promise<void> {
+    const workspace = this.workspaces.find(w => w.name === workspaceName);
+    if (!workspace) {
+      log('Workspace not found: %s', workspaceName);
+      return;
+    }
+    
+    const bot = this.bots.find(b => b.keyword === workspace.mentionKeyword);
+    if (!bot) {
+      log('Bot not found for workspace: %s (keyword=%s)', workspaceName, workspace.mentionKeyword);
+      return;
+    }
+    
     await bot.sendText(text);
   }
 
@@ -533,43 +631,31 @@ export class MultiTaskRunner {
         `## Response`,
         ``,
         response,
-        ``,
       ].join('\n');
 
       writeFileSync(file, md, 'utf-8');
-      log('persisted to workspace → %s', file);
+      log('persisted to workspace: %s', file);
     } catch (err) {
       log('Failed to persist to workspace: %s', (err as Error).message);
     }
   }
 
-  /** 保存到runs目录（按任务和日期分子目录） */
+  /** 保存运行记录 */
   private persist(
     runId: string,
     parsed: { slot: number; prompt: string; raw: string },
     response: string,
     durationMs: number,
     senderId: string,
-    taskName?: string | null,
-    actualSlot?: number,
+    taskName: string | null,
+    actualSlot: number,
   ): void {
-    const task = taskName || 'unknown';
-    
-    // 从runId提取日期 (2026-04-28T08-09-58-004Z -> 20260428)
-    const dateMatch = runId.match(/^(\d{4})-(\d{2})-(\d{2})/);
-    const dateStr = dateMatch ? `${dateMatch[1]}${dateMatch[2]}${dateMatch[3]}` : 'unknown';
-    
-    // 按任务和日期分组: runs/DEVCLI/20260428/
-    const taskDir = path.join(this.runsDir, task, dateStr);
-
-    mkdirSync(taskDir, { recursive: true });
-
-    const file = path.join(taskDir, `${runId}.md`);
+    const file = path.join(this.runsDir, `${runId}.md`);
     const md = [
       `# Run ${runId}`,
       ``,
-      `- **Task**: ${task}`,
-      `- **Slot**: ${actualSlot !== undefined ? actualSlot : parsed.slot}`,
+      `- **Task**: ${taskName || 'unknown'}`,
+      `- **Slot**: ${actualSlot}`,
       `- **Sender**: ${senderId}`,
       `- **Duration**: ${durationMs} ms`,
       ``,
@@ -578,11 +664,15 @@ export class MultiTaskRunner {
       `> ${parsed.prompt.replace(/\n/g, '\n> ')}`,
       ``,
       `## Response`,
-        ``,
-        response,
-        ``,
-      ].join('\n');
+      ``,
+      response,
+    ].join('\n');
+
+    try {
       writeFileSync(file, md, 'utf-8');
-      log('persisted → %s', file);
+      log('persisted: %s', file);
+    } catch (err) {
+      log('Failed to persist: %s', (err as Error).message);
+    }
   }
 }
