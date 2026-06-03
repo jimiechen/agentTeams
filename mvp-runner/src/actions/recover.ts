@@ -1,5 +1,8 @@
 // src/actions/recover.ts - 恢复动作
 // 三类失败的恢复函数
+//
+// [0603注释] 所有自动按钮点击逻辑已禁用（E2E 测试期间避免干扰 Trae IDE Agent）
+// 恢复方式: 搜索 "0603注释" 取消对应 btn.click() 的注释即可
 
 import createDebug from 'debug';
 import { CDPClient } from '../cdp/client.js';
@@ -22,7 +25,7 @@ export interface RecoveryOptions {
 
 /**
  * 恢复终端卡死
- * 点击"后台运行"或"取消"按钮
+ * [0603注释] 点击"后台运行"或"取消"按钮 → 已禁用，仅记录日志
  */
 export async function recoverTerminalHang(
   cdp: CDPClient,
@@ -63,74 +66,48 @@ export async function recoverTerminalHang(
 
   const selectorText = policy === 'background' ? '后台运行' : '取消';
 
+  // [0603注释] 不再执行 btn.click()，仅检测按钮是否存在并记录日志
   const result = await cdp.evaluate<{
-    success: boolean;
+    found: boolean;
+    visible: boolean;
     action: string;
     reason?: string;
   }>(`
     (() => {
       const buttons = document.querySelectorAll('.icd-btn.icd-btn-tertiary');
-      const btn = Array.from(buttons).find(b => 
+      const btn = Array.from(buttons).find(b =>
         b.textContent?.includes('${selectorText}')
       );
-      
+
       if (!btn) {
-        return { success: false, action: '${policy}', reason: 'button-not-found' };
+        return { found: false, visible: false, action: '${policy}', reason: 'button-not-found' };
       }
-      
-      if (btn.offsetParent === null) {
-        return { success: false, action: '${policy}', reason: 'button-not-visible' };
-      }
-      
-      try {
-        btn.click();
-        return { success: true, action: '${policy}' };
-      } catch (err) {
-        return { success: false, action: '${policy}', reason: err.message };
-      }
+
+      return {
+        found: true,
+        visible: btn.offsetParent !== null,
+        action: '${policy}',
+        reason: '[0603注释] 检测到终端超时按钮但点击已禁用',
+      };
     })()
   `);
 
-  // 等待1秒验证信号消失
-  if (result.success) {
-    await new Promise(r => setTimeout(r, 1000));
-    const verified = await cdp.evaluate<boolean>(`
-      (() => {
-        const buttons = document.querySelectorAll('.icd-btn.icd-btn-tertiary');
-        return !Array.from(buttons).some(b => 
-          /后台运行|取消/.test(b.textContent || '')
-        );
-      })()
-    `);
-    
-    if (!verified) {
-      debug('Terminal hang recovery not verified');
-      result.success = false;
-      result.reason = 'not-verified';
-    }
-  }
-
-  // 记录审计日志
+  // [0603注释] 日志保留，点击已禁用
   options?.logger?.logRecoveryAudit({
     taskId: options?.taskId || 'unknown',
     action: policy === 'background' ? 'click-stop' : 'send-esc',
-    result: result.success ? 'success' : 'failed',
-    reason: result.reason || '执行成功',
+    result: result.found ? 'detected-skipped' : 'not-found',
+    reason: '[0603注释] 手动终止按钮(终端超时)点击已禁用',
     durationMs: Date.now() - startTime,
   });
 
-  // 记录速率限制操作
-  if (result.success) {
-    recoveryRateLimiter.recordOperation('recovery');
-  }
-
-  debug('Terminal hang recovery result: %o', result);
-  return result;
+  debug('[0603注释] Terminal hang detected but click disabled: %o', result);
+  return { success: false, action: policy, reason: result.reason || '[0603注释] 手动终止按钮点击已禁用' };
 }
 
 /**
  * 恢复删除文件弹窗
- * 点击"保留"或"删除"按钮
+ * [0603注释] 点击"保留"或"删除"按钮 → 已禁用，仅记录日志
  */
 export async function recoverDeleteModal(
   cdp: CDPClient,
@@ -144,57 +121,40 @@ export async function recoverDeleteModal(
     ? '.icd-delete-files-command-card-v2-actions-delete'
     : '.icd-delete-files-command-card-v2-actions-cancel';
 
+  // [0603注释] 仅检测弹窗存在，不执行点击
   const result = await cdp.evaluate<{
-    success: boolean;
+    found: boolean;
     action: string;
     reason?: string;
   }>(`
     (() => {
       const btn = document.querySelector('${selector}');
-      
       if (!btn) {
-        return { success: false, action: '${policy}', reason: 'modal-not-found' };
+        return { found: false, action: '${policy}', reason: 'modal-not-found' };
       }
-      
-      try {
-        btn.click();
-        return { success: true, action: '${policy}' };
-      } catch (err) {
-        return { success: false, action: '${policy}', reason: err.message };
-      }
+      return {
+        found: true,
+        action: '${policy}',
+        reason: '[0603注释] 检测到删除弹窗但点击已禁用',
+      };
     })()
   `);
 
-  // 等待1秒验证弹窗消失
-  if (result.success) {
-    await new Promise(r => setTimeout(r, 1000));
-    const verified = await cdp.evaluate<boolean>(`
-      !document.querySelector('.icd-delete-files-command-card-v2-actions-delete')
-    `);
-    
-    if (!verified) {
-      debug('Delete modal recovery not verified');
-      result.success = false;
-      result.reason = 'not-verified';
-    }
-  }
-
-  // 记录审计日志
   options?.logger?.logRecoveryAudit({
     taskId: options?.taskId || 'unknown',
     action: policy === 'delete' ? 'click-delete' : 'click-retain',
-    result: result.success ? 'success' : 'failed',
-    reason: result.reason || '执行成功',
+    result: result.found ? 'detected-skipped' : 'not-found',
+    reason: '[0603注释] 删除弹窗按钮点击已禁用',
     durationMs: Date.now() - startTime,
   });
 
-  debug('Delete modal recovery result: %o', result);
-  return result;
+  debug('[0603注释] Delete modal detected but click disabled: %o', result);
+  return { success: false, action: policy, reason: result.reason || '[0603注释] 删除弹窗按钮点击已禁用' };
 }
 
 /**
  * 恢复覆盖文件弹窗
- * 点击"保留"或"覆盖"按钮
+ * [0603注释] 点击"保留"或"覆盖"按钮 → 已禁用，仅记录日志
  */
 export async function recoverOverwriteModal(
   cdp: CDPClient,
@@ -208,57 +168,40 @@ export async function recoverOverwriteModal(
     ? '.icd-overwrite-files-command-card-v2-actions-overwrite'
     : '.icd-overwrite-files-command-card-v2-actions-cancel';
 
+  // [0603注释] 仅检测弹窗存在，不执行点击
   const result = await cdp.evaluate<{
-    success: boolean;
+    found: boolean;
     action: string;
     reason?: string;
   }>(`
     (() => {
       const btn = document.querySelector('${selector}');
-      
       if (!btn) {
-        return { success: false, action: '${policy}', reason: 'modal-not-found' };
+        return { found: false, action: '${policy}', reason: 'modal-not-found' };
       }
-      
-      try {
-        btn.click();
-        return { success: true, action: '${policy}' };
-      } catch (err) {
-        return { success: false, action: '${policy}', reason: err.message };
-      }
+      return {
+        found: true,
+        action: '${policy}',
+        reason: '[0603注释] 检测到覆盖弹窗但点击已禁用',
+      };
     })()
   `);
 
-  // 等待1秒验证弹窗消失
-  if (result.success) {
-    await new Promise(r => setTimeout(r, 1000));
-    const verified = await cdp.evaluate<boolean>(`
-      !document.querySelector('.icd-overwrite-files-command-card-v2-actions-overwrite')
-    `);
-    
-    if (!verified) {
-      debug('Overwrite modal recovery not verified');
-      result.success = false;
-      result.reason = 'not-verified';
-    }
-  }
-
-  // 记录审计日志
   options?.logger?.logRecoveryAudit({
     taskId: options?.taskId || 'unknown',
-    action: policy === 'overwrite' ? 'click-delete' : 'click-retain',
-    result: result.success ? 'success' : 'failed',
-    reason: result.reason || '执行成功',
+    action: policy === 'overwrite' ? 'click-overwrite' : 'click-keep',
+    result: result.found ? 'detected-skipped' : 'not-found',
+    reason: '[0603注释] 覆盖弹窗按钮点击已禁用',
     durationMs: Date.now() - startTime,
   });
 
-  debug('Overwrite modal recovery result: %o', result);
-  return result;
+  debug('[0603注释] Overwrite modal detected but click disabled: %o', result);
+  return { success: false, action: policy, reason: result.reason || '[0603注释] 覆盖弹窗按钮点击已禁用' };
 }
 
 /**
  * 恢复模型停滞
- * 点击停止按钮
+ * 点击停止按钮让模型重新尝试（此功能保留启用，非手动终止场景）
  */
 export async function recoverModelStalled(
   cdp: CDPClient,
@@ -306,7 +249,7 @@ export async function recoverModelStalled(
     return result;
   }
 
-  // 点击停止按钮
+  // 点击停止按钮（模型停滞恢复，非手动终止）
   const result = await cdp.evaluate<{
     success: boolean;
     action: string;
@@ -317,7 +260,7 @@ export async function recoverModelStalled(
       if (!btn) {
         return { success: false, action: 'stop', reason: 'button-disappeared' };
       }
-      
+
       try {
         btn.click();
         return { success: true, action: 'stop' };
@@ -337,7 +280,7 @@ export async function recoverModelStalled(
         return (icon?.className || '').match(/ArrowUp/i) ? true : false;
       })()
     `);
-    
+
     if (!verified) {
       debug('Model stalled recovery not verified');
       result.success = false;

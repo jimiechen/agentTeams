@@ -1,4 +1,4 @@
-// src/cdp/client.ts - CDP 长连接模块（心跳 + 自动重连）
+// src/cdp/client.ts - CDP 单例长连接模块（心跳 + 自动重连）
 
 import CDP from 'chrome-remote-interface';
 import createDebug from 'debug';
@@ -13,6 +13,7 @@ export interface CDPClientOptions {
 }
 
 export class CDPClient {
+  private static instance: CDPClient | null = null;
   private client: CDP.Client | null = null;
   private host: string;
   private port: number;
@@ -27,7 +28,7 @@ export class CDPClient {
   public Input!: CDP.StableDomains['Input'];
   public Page!: CDP.StableDomains['Page'];
 
-  constructor(opts: CDPClientOptions = {}) {
+  private constructor(opts: CDPClientOptions = {}) {
     this.host = opts.host ?? 'localhost';
     this.port = opts.port ?? 9222;
     this.targetFilter = opts.targetFilter ?? ((t: CDP.Target) =>
@@ -35,7 +36,19 @@ export class CDPClient {
     );
   }
 
+  static getInstance(opts?: CDPClientOptions): CDPClient {
+    if (!CDPClient.instance) {
+      CDPClient.instance = new CDPClient(opts);
+    }
+    return CDPClient.instance;
+  }
+
   async connect(): Promise<void> {
+    if (this.client) {
+      debug('Already connected, skipping');
+      return;
+    }
+
     this.isShuttingDown = false;
     this.reconnectAttempt = 0;
 
@@ -133,17 +146,8 @@ export class CDPClient {
   }
 
   disconnect(): void {
-    this.isShuttingDown = true;
-    this.stopHeartbeat();
-    if (this.client) {
-      try {
-        this.client.close();
-      } catch {
-        // ignore
-      }
-      this.client = null;
-    }
-    debug('CDP disconnected');
+    // 单例模式下禁止外部主动断开，只标记状态
+    console.warn('[cdp] disconnect ignored (singleton)');
   }
 
   async evaluate<T = any>(expression: string, returnByValue = true): Promise<T> {

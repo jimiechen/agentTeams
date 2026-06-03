@@ -46,3 +46,26 @@ export function bootWarn(message: string, meta?: any): void {
 export function bootError(message: string, meta?: any): void {
   bootLog('ERROR', message, meta);
 }
+
+// 阶段二重构：添加 BootLogger 类以兼容 index.ts
+export class BootLogger {
+  private startTime: number = 0;
+  private marks: Array<{ label: string; time: number }> = [];
+
+  start(): void {
+    this.startTime = Date.now();
+    this.marks = [];
+    bootInfo('Boot sequence started');
+  }
+
+  mark(label: string): void {
+    const elapsed = Date.now() - this.startTime;
+    this.marks.push({ label, time: elapsed });
+    bootInfo(`Boot mark: ${label} (+${elapsed}ms)`);
+  }
+
+  finish(): void {
+    const total = Date.now() - this.startTime;
+    bootInfo(`Boot sequence completed in ${total}ms`, { marks: this.marks });
+  }
+}

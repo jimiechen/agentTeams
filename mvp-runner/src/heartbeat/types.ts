@@ -19,7 +19,9 @@ export type SignalType =
   | 'memory_pressure'
   | 'visibility_hidden'
   | 'process_frozen'
-  | 'render_stopped';
+  | 'render_stopped'
+  | 'active_task'
+  | 'no_active_task';
 
 export interface Signal {
   type: SignalType;
@@ -36,6 +38,18 @@ export interface DetectionResult {
   timestamp: number;
   layer: 1 | 2 | 3;
   cost: number;
+}
+
+export interface Layer1Payload {
+  hasActiveTask: boolean;
+  hasInterruptedTask: boolean;
+  hasBackgroundTask: boolean;
+  hasCancelButton: boolean;
+  hasRetryButton: boolean;
+  hasBackgroundButton: boolean;
+  hasModal: boolean;
+  tasks: Array<{ name: string; status: string; isActive: boolean }>;
+  timestamp: number;
 }
 
 export interface BackgroundTimeoutRecoveryConfig {
@@ -59,14 +73,17 @@ export interface BackgroundTimeoutRecoveryConfig {
 }
 
 export interface HeartbeatConfig {
-  layer1Interval: number;
-  layer2Interval: number;
-  layer3Interval: number;
-  maxRetries: number;
-  retryDelay: number;
+  layer1Interval?: number;
+  layer2Interval?: number;
+  layer3Interval?: number;
+  maxRetries?: number;
+  retryDelay?: number;
   signalBufferSize: number;
   confidenceThreshold: number;
   backgroundTimeoutRecovery?: Partial<BackgroundTimeoutRecoveryConfig>;
+  pollMs?: number;
+  maxRecoveryAttempts?: number;
+  recoveryCooldownMs?: number;
 }
 
 export const DEFAULT_BACKGROUND_TIMEOUT_CONFIG: BackgroundTimeoutRecoveryConfig = {

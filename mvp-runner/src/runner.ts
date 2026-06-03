@@ -28,124 +28,17 @@ interface TaskResult {
   id: string;
   slotIndex: number;
   prompt: string;
+  response: string;
   success: boolean;
-  startedAt: string;
-  durationMs: number;
   error?: string;
-  response?: string;
 }
 
-function parseArgs(): { configPath: string } {
-  const args = process.argv.slice(2);
-  let configPath = 'prompts.yaml';
-
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === '--config' && args[i + 1]) {
-      configPath = args[i + 1];
-      i++;
-    }
-  }
-
-  return { configPath };
-}
-
-async function runTask(cdp: CDPClient, task: TaskConfig): Promise<TaskResult> {
-  const startTime = Date.now();
-  const startedAt = new Date().toISOString();
-
-  try {
-    debug(`[1/4] Switching to slot ${task.slot_index}...`);
-    await switchTask(cdp, task.slot_index);
-
-    debug(`[2/4] Filling prompt...`);
-    await fillPrompt(cdp, task.prompt);
-
-    debug(`[3/4] Submitting...`);
-    await submit(cdp);
-
-    debug(`[4/4] Waiting for response...`);
-    const response = await waitResponse(cdp);
-
-    const durationMs = Date.now() - startTime;
-    debug(`Task ${task.id} completed in ${durationMs}ms`);
-
-    return {
-      id: task.id,
-      slotIndex: task.slot_index,
-      prompt: task.prompt,
-      success: true,
-      startedAt,
-      durationMs,
-      response,
-    };
-  } catch (err) {
-    const durationMs = Date.now() - startTime;
-
-    if (err instanceof SelectorResolutionError) {
-      // 选择器失效 → 终止整个 run
-      console.error(`\n⚠️  ${err.message}`);
-      console.error('Trae may have been updated. Run probe-02 to rebuild selectors config.');
-      throw err;
-    }
-
-    const errorMsg = err instanceof MvpError ? err.message : (err as Error).message;
-    console.error(`\n❌ Task ${task.id} failed: ${errorMsg}`);
-
-    return {
-      id: task.id,
-      slotIndex: task.slot_index,
-      prompt: task.prompt,
-      success: false,
-      startedAt,
-      durationMs,
-      error: errorMsg,
-    };
-  }
-}
-
-function writeResult(runDir: string, result: TaskResult): void {
-  const content = [
-    `# Task: ${result.id}`,
-    `**Slot**: ${result.slotIndex}`,
-    `**Started**: ${result.startedAt}`,
-    `**Duration**: ${result.durationMs}ms`,
-    `**Status**: ${result.success ? '✅ Success' : '❌ Failed'}`,
-    '',
-    '## Prompt',
-    `> ${result.prompt}`,
-    '',
-    '## Response',
-    result.response ?? result.error ?? '<RESPONSE TIMEOUT>',
-    '',
-  ].join('\n');
-
-  fs.writeFileSync(path.join(runDir, `${result.id}.md`), content);
-}
-
-function writeErrors(runDir: string, results: TaskResult[]): void {
-  const errors = results.filter(r => !r.success);
-  if (errors.length === 0) return;
-
-  const content = errors.map(r =>
-    `[${r.id}] ${r.error} (slot ${r.slotIndex}, ${r.durationMs}ms)`
-  ).join('\n');
-
-  fs.writeFileSync(path.join(runDir, 'errors.log'), content + '\n');
-}
-
-async function main() {
-  const { configPath } = parseArgs();
-
-  console.log('=== Trae Agent Team MVP Runner ===\n');
-
-  // 加载配置
-  const configRaw = fs.readFileSync(configPath, 'utf-8');
-  const config: RunConfig = parseYaml(configRaw);
-
-  console.log(`Config: ${configPath}`);
-  console.log(`Tasks: ${config.tasks.length}`);
-  console.log(`Output: ${config.output_dir}`);
-  console.log('');
+/**
+ * 运行单轮任务（顺序执行）
+ */
+export async function run(configPath: string): Promise<TaskResult[]> {
+  const configContent = fs.readFileSync(configPath, 'utf-8');
+  const config: RunConfig = parseYaml(configContent);
 
   // 创建输出目录
   const runTimestamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -153,8 +46,8 @@ async function main() {
   fs.mkdirSync(runDir, { recursive: true });
   console.log(`Run directory: ${runDir}\n`);
 
-  // 连接 CDP
-  const cdp = new CDPClient();
+  // 连接 CDP（使用单例）
+  const cdp = CDPClient.getInstance();
   console.log('Connecting to Trae via CDP...');
 
   try {
@@ -167,53 +60,66 @@ async function main() {
   }
 
   const results: TaskResult[] = [];
-  const totalStart = Date.now();
 
-  // 顺序执行任务
-  for (let i = 0; i < config.tasks.length; i++) {
-    const task = config.tasks[i];
-    console.log(`[${i + 1}/${config.tasks.length}] ${task.id} → slot ${task.slot_index}`);
+  for (const task of config.tasks) {
+    console.log(`▶️ Task: ${task.id} (slot ${task.slot_index})`);
+    debug('Running task: %o', task);
 
-    const result = await runTask(cdp, task);
-    results.push(result);
+    try {
+      // 1. 切换到目标 slot
+      await switchTask(cdp, task.slot_index);
+      console.log(`  Switched to slot ${task.slot_index}`);
 
-    writeResult(runDir, result);
+      // 2. 填充 prompt
+      await fillPrompt(cdp, task.prompt);
+      console.log('  Prompt filled');
 
-    if (result.success) {
-      console.log(`  ✅ ${result.durationMs}ms (${result.response?.length ?? 0} chars response)\n`);
-    } else {
-      console.log(`  ❌ ${result.durationMs}ms\n`);
-    }
+      // 3. 提交
+      await submit(cdp);
+      console.log('  Submitted');
 
-    // 任务间等待
-    if (i < config.tasks.length - 1) {
-      await new Promise(r => setTimeout(r, 2000));
+      // 4. 等待响应
+      const response = await waitResponse(cdp, { taskName: task.id, timeoutMs: 300000 });
+      console.log(`  ✅ Response received (${response.length} chars)\n`);
+
+      // 保存结果
+      const resultFile = path.join(runDir, `${task.id}.md`);
+      fs.writeFileSync(resultFile, response, 'utf-8');
+
+      results.push({
+        id: task.id,
+        slotIndex: task.slot_index,
+        prompt: task.prompt,
+        response,
+        success: true,
+      });
+    } catch (err) {
+      const errorMsg = err instanceof MvpError ? err.message : (err as Error).message;
+      console.error(`  ❌ Failed: ${errorMsg}\n`);
+
+      results.push({
+        id: task.id,
+        slotIndex: task.slot_index,
+        prompt: task.prompt,
+        response: '',
+        success: false,
+        error: errorMsg,
+      });
     }
   }
 
-  // 汇总
-  const totalDuration = Date.now() - totalStart;
-  const successCount = results.filter(r => r.success).length;
-  const avgDuration = results.reduce((sum, r) => sum + r.durationMs, 0) / results.length;
+  // 保存汇总
+  const summaryFile = path.join(runDir, 'summary.json');
+  fs.writeFileSync(summaryFile, JSON.stringify({
+    timestamp: runTimestamp,
+    total: config.tasks.length,
+    success: results.filter(r => r.success).length,
+    failed: results.filter(r => !r.success).length,
+    results,
+  }, null, 2), 'utf-8');
 
-  writeErrors(runDir, results);
+  console.log(`\n📊 Summary: ${results.filter(r => r.success).length}/${config.tasks.length} tasks succeeded`);
+  console.log(`📁 Results saved to: ${runDir}`);
 
-  console.log('=== Summary ===');
-  console.log(`✅ ${successCount}/${results.length} tasks completed in ${(totalDuration / 1000).toFixed(1)}s (avg ${(avgDuration / 1000).toFixed(1)}s/task)`);
-
-  if (successCount < results.length) {
-    console.log(`See ${runDir}/errors.log for details`);
-  }
-
-  cdp.disconnect();
+  return results;
 }
-
-main().catch((err) => {
-  if (err instanceof SelectorResolutionError) {
-    // 选择器失效已在上方处理
-    process.exit(1);
-  }
-
-  console.error('\n❌ Fatal error:', (err as Error).message);
-  process.exit(1);
-});

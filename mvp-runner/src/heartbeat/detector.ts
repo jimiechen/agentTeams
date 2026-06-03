@@ -1,332 +1,310 @@
-/**
- * HeartbeatDetector - 心跳检测器核心类
- * 协调三层检测（Layer 1/2/3），管理信号缓冲区，决策健康状态
- */
-
 import type { CDPClient } from '../cdp/client.js';
-import type {
-  HeartbeatConfig,
-  DetectionResult,
-  HeartbeatMode,
-  Signal,
-} from './types.js';
-import type { BackgroundStateContext } from './state-machine.js';
-import { DEFAULT_HEARTBEAT_CONFIG, DEFAULT_BACKGROUND_TIMEOUT_CONFIG } from './types.js';
-import { HealthStateMachine } from './state-machine.js';
-import { Layer1Collector, type Layer1Payload } from './layer1.js';
 import { RecoveryExecutor } from './recovery-executor.js';
+import { HealthStateMachine } from './state-machine.js';
+import { DEFAULT_BACKGROUND_TIMEOUT_CONFIG } from './types.js';
+import type {
+  HeartbeatMode,
+  DetectionResult,
+  Signal,
+  Layer1Payload,
+  HeartbeatConfig,
+  BackgroundTimeoutRecoveryConfig,
+} from './types.js';
 import createDebug from 'debug';
 
 const debug = createDebug('mvp:heartbeat:detector');
 
-// 任务活动追踪器
-interface TaskActivityRecord {
-  outputHash: string;
-  lastActiveAt: number;
-  hasCancelBtn: boolean;
-  hasBackgroundBtn: boolean;
-}
-
-class TaskActivityTracker {
-  private lastActivityMap = new Map<string, TaskActivityRecord>();
-  private suspiciousThresholdMs: number;
-
-  constructor(suspiciousThresholdMs: number = 300000) {
-    this.suspiciousThresholdMs = suspiciousThresholdMs;
-  }
-
-  update(taskName: string, outputSnapshot: string, hasCancelBtn: boolean, hasBackgroundBtn: boolean): {
-    taskName: string;
-    silentMs: number;
-    isSuspicious: boolean;
-  } {
-    const now = Date.now();
-    const prev = this.lastActivityMap.get(taskName);
-    const currentHash = this.hashString(outputSnapshot);
-
-    const hasChanged = !prev ||
-      prev.outputHash !== currentHash ||
-      prev.hasCancelBtn !== hasCancelBtn ||
-      prev.hasBackgroundBtn !== hasBackgroundBtn;
-
-    if (hasChanged) {
-      this.lastActivityMap.set(taskName, {
-        outputHash: currentHash,
-        lastActiveAt: now,
-        hasCancelBtn,
-        hasBackgroundBtn,
-      });
-    }
-
-    const record = this.lastActivityMap.get(taskName)!;
-    const silentMs = now - record.lastActiveAt;
-
-    return {
-      taskName,
-      silentMs,
-      isSuspicious: silentMs > this.suspiciousThresholdMs,
-    };
-  }
-
-  private hashString(str: string): string {
-    let hash = 0;
-    for (let i = 0; i < str.length; i++) {
-      const char = str.charCodeAt(i);
-      hash = ((hash << 5) - hash) + char;
-      hash = hash & hash;
-    }
-    return hash.toString();
-  }
-
-  getStats(): Map<string, TaskActivityRecord> {
-    return new Map(this.lastActivityMap);
-  }
-
-  reset(): void {
-    this.lastActivityMap.clear();
-  }
-}
-
 export class HeartbeatDetector {
-  private config: HeartbeatConfig;
   private cdp: CDPClient;
-  private stateMachine: HealthStateMachine;
-  private layer1Collector: Layer1Collector;
   private recoveryExecutor: RecoveryExecutor;
-  private signalBuffer: Signal[] = [];
-  private layer1Timer: NodeJS.Timeout | null = null;
-  private layer2Timer: NodeJS.Timeout | null = null;
-  private layer3Timer: NodeJS.Timeout | null = null;
+  private stateMachine: HealthStateMachine;
+  private config: HeartbeatConfig;
   private isRunning = false;
-  private onModeChange?: (from: HeartbeatMode, to: HeartbeatMode, context?: { interruptedTasks?: string[] }) => void;
-  private lastLayer1Payload?: Layer1Payload;
-  private taskActivityTracker: TaskActivityTracker;
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private signalBuffer: Signal[] = [];
+  private lastLayer1Payload: Layer1Payload | null = null;
+  private onModeChange?: (
+    from: HeartbeatMode,
+    to: HeartbeatMode,
+    context: { interruptedTasks?: string[] }
+  ) => void;
+  private onStall?: (info: {
+    mode: HeartbeatMode;
+    duration: number;
+    confidence: number;
+  }) => void;
 
   constructor(
     cdp: CDPClient,
-    config?: Partial<HeartbeatConfig>,
-    onModeChange?: (from: HeartbeatMode, to: HeartbeatMode) => void
+    opts: {
+      pollMs?: number;
+      onModeChange?: HeartbeatDetector['onModeChange'];
+      onStall?: HeartbeatDetector['onStall'];
+      config?: Partial<HeartbeatConfig>;
+    }
   ) {
     this.cdp = cdp;
-    this.config = { ...DEFAULT_HEARTBEAT_CONFIG, ...config };
+    this.config = {
+      pollMs: opts.pollMs ?? 5000,
+      signalBufferSize: 20,
+      confidenceThreshold: 0.5,
+      maxRecoveryAttempts: 3,
+      recoveryCooldownMs: 30000,
+      backgroundTimeoutRecovery: DEFAULT_BACKGROUND_TIMEOUT_CONFIG,
+      ...opts.config,
+    };
     this.stateMachine = new HealthStateMachine();
-    this.layer1Collector = new Layer1Collector();
     this.recoveryExecutor = new RecoveryExecutor(cdp, this.stateMachine);
-    this.onModeChange = onModeChange;
-    this.taskActivityTracker = new TaskActivityTracker(300000); // 5分钟阈值
+    this.onModeChange = opts.onModeChange;
+    this.onStall = opts.onStall;
   }
 
-  /**
-   * 启动三层检测定时器
-   */
-  async start(): Promise<void> {
-    if (this.isRunning) {
-      debug('HeartbeatDetector already running');
-      return;
-    }
-
+  start(): void {
+    if (this.isRunning) return;
     this.isRunning = true;
-    debug(
-      'Starting HeartbeatDetector: L1=%dms, L2=%dms, L3=%dms',
-      this.config.layer1Interval,
-      this.config.layer2Interval,
-      this.config.layer3Interval
-    );
+    debug('Heartbeat detector started (pollMs=%d)', this.config.pollMs);
 
-    // Layer 1: 快速检测（5秒）
-    this.layer1Timer = setInterval(
-      () => this.runLayer1(),
-      this.config.layer1Interval
-    );
-
-    // Layer 2: 内容检测（15秒）
-    this.layer2Timer = setInterval(
-      () => this.runLayer2(),
-      this.config.layer2Interval
-    );
-
-    // Layer 3: 深度检测（30秒）
-    this.layer3Timer = setInterval(
-      () => this.runLayer3(),
-      this.config.layer3Interval
-    );
-
-    // 立即执行一次Layer 1检测
-    await this.runLayer1();
+    this.timer = setInterval(async () => {
+      try {
+        await this.tick();
+      } catch (err) {
+        debug('Heartbeat tick error: %s', (err as Error).message);
+      }
+    }, this.config.pollMs);
   }
 
-  /**
-   * 停止所有检测定时器
-   */
-  async stop(): Promise<void> {
-    if (!this.isRunning) return;
-
+  stop(): void {
     this.isRunning = false;
-    debug('Stopping HeartbeatDetector');
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    debug('Heartbeat detector stopped');
+  }
 
-    if (this.layer1Timer) {
-      clearInterval(this.layer1Timer);
-      this.layer1Timer = null;
+  private async tick(): Promise<void> {
+    if (!this.isRunning) return;
+
+    // Layer 1: 基础检测（始终执行）
+    const layer1Result = await this.runLayer1();
+    if (layer1Result) {
+      await this.processResult(layer1Result.result, layer1Result.payload);
     }
-    if (this.layer2Timer) {
-      clearInterval(this.layer2Timer);
-      this.layer2Timer = null;
-    }
-    if (this.layer3Timer) {
-      clearInterval(this.layer3Timer);
-      this.layer3Timer = null;
-    }
+
+    // Layer 2: 内容检测（仅在非normal状态时执行）
+    await this.runLayer2();
+
+    // Layer 3: 深度检测（仅在frozen或crashed状态时执行）
+    await this.runLayer3();
   }
 
   /**
-   * Layer 1: 快速检测
+   * Layer 1: 基础检测
+   * 检查任务状态、DOM快照、按钮状态等
    */
-  private async runLayer1(): Promise<void> {
-    if (!this.isRunning) return;
+  private async runLayer1(): Promise<{ result: DetectionResult; payload: Layer1Payload } | null> {
+    if (!this.isRunning) return null;
 
     try {
-      const { result, payload } = await this.layer1Collector.collect(this.cdp);
-      await this.processResult(result, payload);
+      const startTime = Date.now();
 
-      // 任务级活动检测（新增）
-      if (payload?.tasks) {
-        await this.checkTaskActivity(payload.tasks);
+      // 获取所有任务状态
+      const tasks = await this.getTaskStates();
+
+      // 检查是否有活跃任务
+      const activeTask = tasks.find((t) => t.isActive);
+      const hasActiveTask = !!activeTask;
+
+      // 检查是否有中断任务
+      const interruptedTasks = tasks.filter((t) => t.status === 'interrupted');
+      const hasInterruptedTask = interruptedTasks.length > 0;
+
+      // 检查是否有后台任务
+      const backgroundTasks = tasks.filter((t) => t.status === 'background');
+      const hasBackgroundTask = backgroundTasks.length > 0;
+
+      // 检查是否有取消按钮（说明有任务在运行）
+      const hasCancelButton = await this.checkCancelButton();
+
+      // 检查是否有重试按钮（说明有任务中断）
+      const hasRetryButton = await this.checkRetryButton();
+
+      // 检查是否有后台运行按钮
+      const hasBackgroundButton = await this.checkBackgroundButton();
+
+      // 检查是否有保留/删除弹窗
+      const hasModal = await this.checkModal();
+
+      // 构建payload
+      const payload: Layer1Payload = {
+        hasActiveTask,
+        hasInterruptedTask,
+        hasBackgroundTask,
+        hasCancelButton,
+        hasRetryButton,
+        hasBackgroundButton,
+        hasModal,
+        tasks,
+        timestamp: startTime,
+      };
+
+      // 确定模式
+      let mode: HeartbeatMode = 'normal';
+      let confidence = 0.5;
+
+      if (hasModal) {
+        mode = 'frozen';
+        confidence = 0.9;
+      } else if (hasRetryButton) {
+        mode = 'frozen';
+        confidence = 0.8;
+      } else if (hasBackgroundButton && !hasActiveTask) {
+        mode = 'background';
+        confidence = 0.7;
+      } else if (!hasActiveTask && !hasCancelButton && !hasBackgroundTask) {
+        mode = 'idle';
+        confidence = 0.6;
+      } else if (hasActiveTask && hasCancelButton) {
+        mode = 'normal';
+        confidence = 0.9;
       }
 
-      if (result.cost > 5) {
-        debug('Layer 1 cost warning: %dms', result.cost);
-      }
+      const result: DetectionResult = {
+        mode,
+        confidence,
+        signals: [
+          {
+            type: hasActiveTask ? 'active_task' : 'no_active_task',
+            source: 'layer1',
+            value: payload,
+            timestamp: startTime,
+            weight: 0.5,
+          },
+        ],
+        timestamp: startTime,
+        layer: 1,
+        cost: Date.now() - startTime,
+      };
+
+      return { result, payload };
     } catch (error) {
       debug('Layer 1 error: %s', error instanceof Error ? error.message : 'unknown');
-    }
-  }
-
-  /**
-   * 检查每个任务的活动状态
-   * 基于 TaskActivityTracker 维护每个任务的静默时长
-   */
-  private suspiciousTaskCooldown = new Map<string, number>();
-  private readonly SUSPICIOUS_COOLDOWN_MS = 120000; // 2分钟冷却时间
-
-  private async checkTaskActivity(tasks: Array<{ name: string; status: string; isActive: boolean }>): Promise<void> {
-    for (const task of tasks) {
-      // 获取该任务的输出快照（无论状态如何，都需要更新 tracker）
-      const taskSnapshot = await this.getTaskSnapshot(task.name);
-      if (taskSnapshot) {
-        const activity = this.taskActivityTracker.update(
-          task.name,
-          taskSnapshot.outputSnapshot,
-          taskSnapshot.hasCancelBtn,
-          taskSnapshot.hasBackgroundBtn
-        );
-
-        // 只有 in_progress 任务才触发可疑检测
-        if (task.status === 'in_progress' && activity.isSuspicious) {
-          // 检查 cooldown
-          const lastTriggered = this.suspiciousTaskCooldown.get(task.name);
-          const now = Date.now();
-          if (lastTriggered && (now - lastTriggered) < this.SUSPICIOUS_COOLDOWN_MS) {
-            debug('⏳ Task %s suspicious but in cooldown (%dms left)', task.name, this.SUSPICIOUS_COOLDOWN_MS - (now - lastTriggered));
-            continue;
-          }
-
-          debug('🚨 Task %s is suspicious: silent for %dms', task.name, activity.silentMs);
-          this.suspiciousTaskCooldown.set(task.name, now);
-          // 触发可疑任务处理
-          await this.handleSuspiciousTask(task.name, activity.silentMs);
-        } else {
-          debug('✅ Task %s active: silent for %dms, status=%s', task.name, activity.silentMs, task.status);
-        }
-      }
-    }
-  }
-
-  /**
-   * 获取指定任务的快照
-   * 直接在 DOM 中查询，无需切换任务
-   */
-  private async getTaskSnapshot(taskName: string): Promise<{
-    outputSnapshot: string;
-    hasCancelBtn: boolean;
-    hasBackgroundBtn: boolean;
-  } | null> {
-    try {
-      const result = await this.cdp.evaluate<{
-        outputSnapshot: string;
-        hasCancelBtn: boolean;
-        hasBackgroundBtn: boolean;
-      }>(`
-        (() => {
-          // 找到任务项
-          const items = document.querySelectorAll('.index-module__task-item___zOpfg');
-          let targetItem = null;
-          for (const item of items) {
-            if (item.textContent?.includes('${taskName}')) {
-              targetItem = item;
-              break;
-            }
-          }
-          if (!targetItem) return null;
-
-          // 尝试在任务容器内查找按钮
-          const container = targetItem.closest('[data-task-panel], [class*="task"], [class*="chat"]');
-          let hasCancelBtn = false;
-          let hasBackgroundBtn = false;
-          let outputSnapshot = '';
-
-          if (container) {
-            // 精确匹配取消按钮：必须包含"取消"文本
-            const allBtns = container.querySelectorAll('button, .icd-btn.icd-btn-tertiary');
-            for (const btn of allBtns) {
-              const text = btn.textContent || '';
-              if (text.includes('取消')) hasCancelBtn = true;
-              if (text.includes('后台')) hasBackgroundBtn = true;
-            }
-
-            // 如果没有在容器内找到，尝试全局查找（当前活动任务）
-            if (!hasCancelBtn && !hasBackgroundBtn) {
-              const globalBtns = document.querySelectorAll('.icd-btn.icd-btn-tertiary');
-              for (const btn of globalBtns) {
-                const text = btn.textContent || '';
-                if (text.includes('取消')) hasCancelBtn = true;
-                if (text.includes('后台')) hasBackgroundBtn = true;
-              }
-            }
-
-            const outputEl = container.querySelector('.chat-turn, .terminal, [class*="output"]');
-            outputSnapshot = outputEl?.textContent?.slice(-500) || '';
-          }
-
-          return { outputSnapshot, hasCancelBtn, hasBackgroundBtn };
-        })()
-      `);
-
-      return result;
-    } catch (error) {
-      debug('Error getting task snapshot for %s: %s', taskName, error instanceof Error ? error.message : 'unknown');
       return null;
     }
   }
 
   /**
-   * 处理可疑任务
+   * 获取所有任务状态
    */
-  private async handleSuspiciousTask(taskName: string, silentMs: number): Promise<void> {
-    debug('Handling suspicious task: %s (silent for %dms)', taskName, silentMs);
+  private async getTaskStates(): Promise<
+    Array<{ name: string; status: string; isActive: boolean }>
+  > {
+    try {
+      const value = await this.cdp.evaluate<
+        Array<{ name: string; status: string; isActive: boolean }>
+      >(`
+        (() => {
+          const items = document.querySelectorAll('.index-module__task-item___zOpfg');
+          return Array.from(items).map(item => {
+            const text = item.textContent || '';
+            const isActive = item.classList.contains('active') || 
+              item.classList.contains('selected') ||
+              item.getAttribute('data-active') === 'true';
+            let status = 'idle';
+            if (text.includes('中断')) status = 'interrupted';
+            else if (text.includes('后台')) status = 'background';
+            else if (text.includes('运行中')) status = 'in_progress';
+            return { name: text.slice(0, 20), status, isActive };
+          });
+        })()
+      `);
+      return value || [];
+    } catch {
+      return [];
+    }
+  }
 
-    // 第一步：飞书告警（只告警，不阻塞）
-    this.notifyGroup(`[agentTeams] ⚠️ ${taskName} 疑似卡死\n静默时长: ${Math.round(silentMs / 1000)}秒\n将自动尝试恢复`);
+  /**
+   * 检查是否有取消按钮
+   */
+  private async checkCancelButton(): Promise<boolean> {
+    try {
+      const value = await this.cdp.evaluate<boolean>(`
+        (() => {
+          const btns = Array.from(document.querySelectorAll('.icd-btn.icd-btn-tertiary'));
+          return btns.some(b => b.textContent?.includes('取消'));
+        })()
+      `);
+      return value || false;
+    } catch {
+      return false;
+    }
+  }
 
-    // 第二步：立即尝试恢复（不等待人工确认，避免阻塞）
-    debug('Auto-recovering suspicious task: %s', taskName);
-    const results = await this.recoveryExecutor.executeSuspiciousTaskRecovery(taskName);
+  /**
+   * 检查是否有重试按钮
+   */
+  private async checkRetryButton(): Promise<boolean> {
+    try {
+      const value = await this.cdp.evaluate<boolean>(`
+        (() => {
+          const btn = document.querySelector('button[aria-label="重试"]');
+          return !!btn;
+        })()
+      `);
+      return value || false;
+    } catch {
+      return false;
+    }
+  }
 
-    // 记录恢复结果
-    for (const result of results) {
-      if (result.success) {
-        debug('✅ Recovery succeeded for %s: %s', taskName, result.action.id);
+  /**
+   * 检查是否有后台运行按钮
+   */
+  private async checkBackgroundButton(): Promise<boolean> {
+    try {
+      const value = await this.cdp.evaluate<boolean>(`
+        (() => {
+          const btns = Array.from(document.querySelectorAll('.icd-btn.icd-btn-tertiary'));
+          return btns.some(b => b.textContent?.includes('后台运行'));
+        })()
+      `);
+      return value || false;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 检查是否有弹窗
+   */
+  private async checkModal(): Promise<boolean> {
+    try {
+      const value = await this.cdp.evaluate<boolean>(`
+        (() => {
+          return !!document.querySelector('[role="dialog"], [class*="modal"], [class*="mask"]');
+        })()
+      `);
+      return value || false;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 尝试恢复中断的任务
+   */
+  private async tryRecoverInterruptedTasks(
+    tasks: Array<{ name: string; status: string }>
+  ): Promise<void> {
+    const interruptedTasks = tasks.filter((t) => t.status === 'interrupted');
+    for (const task of interruptedTasks) {
+      debug('Attempting to recover interrupted task: %s', task.name);
+      const result = await this.recoveryExecutor.executeInterruptedRecovery(task.name);
+      if (result.some((r) => r.success)) {
+        debug('✅ Recovered interrupted task: %s', task.name);
       } else {
-        debug('❌ Recovery failed for %s: %s', taskName, result.error);
+        debug('❌ Recovery failed for %s: %s', task.name, result[0]?.error);
       }
     }
   }
@@ -343,7 +321,7 @@ export class HeartbeatDetector {
    * 延迟
    */
   private delay(ms: number): Promise<void> {
-    return new Promise(resolve => setTimeout(resolve, ms));
+    return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
   /**
@@ -382,7 +360,10 @@ export class HeartbeatDetector {
   /**
    * 处理检测结果
    */
-  private async processResult(result: DetectionResult, payload?: Layer1Payload): Promise<void> {
+  private async processResult(
+    result: DetectionResult,
+    payload?: Layer1Payload
+  ): Promise<void> {
     // 保存最后一次 Layer 1 payload
     if (payload) {
       this.lastLayer1Payload = payload;
@@ -416,8 +397,8 @@ export class HeartbeatDetector {
           const context: { interruptedTasks?: string[] } = {};
           if (payload?.tasks) {
             const interruptedTasks = payload.tasks
-              .filter(t => t.status === 'interrupted')
-              .map(t => t.name);
+              .filter((t) => t.status === 'interrupted')
+              .map((t) => t.name);
             if (interruptedTasks.length > 0) {
               context.interruptedTasks = interruptedTasks;
             }
@@ -475,32 +456,47 @@ export class HeartbeatDetector {
    */
   private inactiveTaskTimers = new Map<string, number>();
 
-  private async checkInactiveTasks(tasks: Array<{ name: string; status: string; isActive: boolean }>): Promise<void> {
-    const inactiveInProgress = tasks.filter(t => t.status === 'in_progress' && !t.isActive);
-    
+  private async checkInactiveTasks(
+    tasks: Array<{ name: string; status: string; isActive: boolean }>
+  ): Promise<void> {
+    const inactiveInProgress = tasks.filter(
+      (t) => t.status === 'in_progress' && !t.isActive
+    );
+
     for (const task of inactiveInProgress) {
       const firstSeen = this.inactiveTaskTimers.get(task.name);
       const now = Date.now();
-      
+
       if (!firstSeen) {
         // 首次发现该非活动in_progress任务，记录时间
         this.inactiveTaskTimers.set(task.name, now);
-        debug('⏳ Inactive in-progress task detected: %s, starting monitoring', task.name);
-      } else if (now - firstSeen > 300000) { // 5分钟超时
+        debug(
+          '⏳ Inactive in-progress task detected: %s, starting monitoring',
+          task.name
+        );
+      } else if (now - firstSeen > 300000) {
         // 超过5分钟仍然是非活动in_progress，尝试切换到该任务检查
-        debug('🚨 Inactive task %s in_progress for >5min, attempting to switch and check', task.name);
+        debug(
+          '🚨 Inactive task %s in_progress for >5min, attempting to switch and check',
+          task.name
+        );
         await this.switchToTaskAndCheck(task.name);
         // 重置计时器，避免频繁切换
         this.inactiveTaskTimers.set(task.name, now);
       }
     }
-    
+
     // 清理不再符合条件的任务
     for (const [name, _] of this.inactiveTaskTimers) {
-      const stillExists = tasks.find(t => t.name === name && t.status === 'in_progress' && !t.isActive);
+      const stillExists = tasks.find(
+        (t) => t.name === name && t.status === 'in_progress' && !t.isActive
+      );
       if (!stillExists) {
         this.inactiveTaskTimers.delete(name);
-        debug('✅ Inactive task %s no longer in_progress, cleared timer', name);
+        debug(
+          '✅ Inactive task %s no longer in_progress, cleared timer',
+          name
+        );
       }
     }
   }
@@ -524,12 +520,12 @@ export class HeartbeatDetector {
           return false;
         })()
       `);
-      
+
       if (switched) {
         debug('✅ Switched to task %s to check status', taskName);
         // 等待UI更新
-        await new Promise(resolve => setTimeout(resolve, 2000));
-        
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+
         // 检查该任务是否有取消按钮（说明确实在运行）
         const hasCancelBtn = await this.cdp.evaluate<boolean>(`
           (() => {
@@ -537,7 +533,7 @@ export class HeartbeatDetector {
             return btns.some(b => b.textContent?.includes('取消'));
           })()
         `);
-        
+
         if (hasCancelBtn) {
           debug('⚠️ Task %s has cancel button, may be stuck', taskName);
           // 任务有取消按钮，说明确实在运行但可能卡住了
@@ -549,7 +545,11 @@ export class HeartbeatDetector {
         debug('❌ Failed to switch to task %s', taskName);
       }
     } catch (error) {
-      debug('Error switching to task %s: %s', taskName, error instanceof Error ? error.message : 'unknown');
+      debug(
+        'Error switching to task %s: %s',
+        taskName,
+        error instanceof Error ? error.message : 'unknown'
+      );
     }
   }
 
@@ -557,7 +557,8 @@ export class HeartbeatDetector {
    * 检查background模式是否超时
    */
   private async checkBackgroundTimeout(): Promise<void> {
-    const bgConfig = this.config.backgroundTimeoutRecovery || DEFAULT_BACKGROUND_TIMEOUT_CONFIG;
+    const bgConfig =
+      this.config.backgroundTimeoutRecovery || DEFAULT_BACKGROUND_TIMEOUT_CONFIG;
     if (!bgConfig.enabled) return;
 
     const ctx = this.stateMachine.getBackgroundContext();
@@ -582,11 +583,17 @@ export class HeartbeatDetector {
       const timeoutMs = bgConfig.silentTimeoutMs || 300000;
 
       if (silentDuration > timeoutMs) {
-        debug('Background timeout detected after %dms, triggering recovery', silentDuration);
+        debug(
+          'Background timeout detected after %dms, triggering recovery',
+          silentDuration
+        );
         await this.recoveryExecutor.executeBackgroundTimeout(ctx);
       }
     } catch (error) {
-      debug('Background timeout check error: %s', error instanceof Error ? error.message : 'unknown');
+      debug(
+        'Background timeout check error: %s',
+        error instanceof Error ? error.message : 'unknown'
+      );
     }
   }
 

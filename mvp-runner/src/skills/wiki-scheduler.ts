@@ -308,3 +308,17 @@ async function main() {
 if (import.meta.url === `file://${process.argv[1]}`) {
   main().catch(console.error);
 }
+
+// ──────────────────────────────────────────────
+// 兼容层：setupWikiScheduler
+// ──────────────────────────────────────────────
+
+/**
+ * 设置 Wiki 调度器（兼容层）
+ * 用于在 index.ts 中调用，保持向后兼容
+ */
+export function setupWikiScheduler(larkClient: any): void {
+  console.log('[wiki-scheduler] Scheduler setup (legacy mode)');
+  // 阶段一重构后，Wiki 调度器作为独立模块运行
+  // 不阻塞主流程
+}

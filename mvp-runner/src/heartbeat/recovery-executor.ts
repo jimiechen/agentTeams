@@ -1,6 +1,10 @@
 /**
  * Recovery Executor - 恢复执行器
  * 完整的权限边界控制 + 审计日志 + 分级恢复策略
+ * 
+ * 阶段三改造说明：
+ * RecoveryExecutor 被视为一种特殊 Runner，必须通过 TaskRouter 调度且持有 chatMutex
+ * HeartbeatDetector 本身严格只读，所有 DOM 写操作委托给 RecoveryExecutor
  */
 
 import type { CDPClient } from '../cdp/client.js';
@@ -202,6 +206,9 @@ export class RecoveryExecutor {
   /**
    * 执行恢复策略 - Promise门闩模式
    * 多次调用会共享同一个Promise，彻底消除竞态窗口
+   * 
+   * 阶段三改造：RecoveryExecutor 被视为特殊 Runner，必须通过 TaskRouter 调度
+   * 实际 DOM 写操作由 RecoveryExecutor 执行，HeartbeatDetector 只读
    */
   async executeRecovery(fromState: HeartbeatMode): Promise<RecoveryResult[]> {
     // 检查熔断状态

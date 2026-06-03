@@ -197,6 +197,7 @@ export class LarkBot {
       const atObjects = atUserIds.map(userId => ({
         tag: 'at' as const,
         user_id: userId,
+        user_name: '',
       }));
       
       // 构建 post 消息内容（支持 at mention）
@@ -362,6 +363,57 @@ export class LarkBot {
         `${params.summary}\n\n查看完整报告: ${params.docUrl}`
       );
     }
+  }
+}
+
+// 阶段二重构：添加 LarkClient 类作为兼容层
+export class LarkClient {
+  private bot: LarkBot | null = null;
+  private messageHandler: ((msg: any) => void) | null = null;
+
+  async connect(): Promise<void> {
+    const appId = process.env.LARK_APP_ID;
+    const appSecret = process.env.LARK_APP_SECRET;
+    const chatId = process.env.LARK_CHAT_ID;
+    const mentionKeyword = process.env.LARK_MENTION_KEYWORD || 'PMCLI';
+
+    if (!appId || !appSecret || !chatId) {
+      console.warn('[lark-client] Missing env vars, skipping connection');
+      return;
+    }
+
+    this.bot = new LarkBot({
+      appId,
+      appSecret,
+      chatId,
+      mentionKeyword,
+    });
+
+    await this.bot.start(async (inbound, keyword) => {
+      if (this.messageHandler) {
+        this.messageHandler(inbound);
+      }
+    });
+
+    console.log('[lark-client] Connected');
+  }
+
+  onMessage(handler: (msg: any) => void): void {
+    this.messageHandler = handler;
+  }
+
+  disconnect(): void {
+    console.log('[lark-client] Disconnecting...');
+    // WS 连接由 LarkBot 内部管理
+  }
+
+  // 兼容旧接口
+  async sendText(text: string): Promise<void> {
+    await this.bot?.sendText(text);
+  }
+
+  async reply(messageId: string, text: string): Promise<void> {
+    await this.bot?.reply(messageId, text);
   }
 }
 

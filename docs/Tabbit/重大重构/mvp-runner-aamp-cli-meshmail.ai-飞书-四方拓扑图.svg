@@ -1,0 +1,11 @@
+<svg width="100%" viewBox="0 0 680 640" role="img" aria-label="四方拓扑关系图" xmlns="http://www.w3.org/2000/svg"><parsererror xmlns="http://www.w3.org/1999/xhtml" style="display: block; white-space: pre; border: 2px solid #c77; padding: 0 1em 0 1em; margin: 1em; background-color: #fdd; color: black"><h3>This page contains the following errors:</h3><div style="font-family:monospace;font-size:12px">error on line 10 at column 68: Premature end of data in tag style line 7
+</div><h3>Below is a rendering of the page up to the first error.</h3></parsererror>
+<defs>
+<marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+<path d="M2 1L8 5L2 9" fill="none" stroke="context-stroke" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+</marker>
+</defs>
+<style>
+.t{font:400 12px ui-sans-serif,system-ui;fill:var(--text-primary,rgba(0,0,0,.8))}
+.th{font:500 14px ui-sans-serif,system-ui;fill:var(--text-primary,rgba(0,0,0,.8))}
+.ts{font:400 11px ui-sans-serif,system-ui;fill:var(--text-secondary</style></svg>

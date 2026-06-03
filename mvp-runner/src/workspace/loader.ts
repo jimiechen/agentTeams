@@ -99,30 +99,23 @@ export function getDefaultWorkspace(workspaces: WorkspaceConfig[]): WorkspaceCon
   return workspaces[0] || null;
 }
 
-/**
- * 加载WikiBot配置
- */
-export function loadWikiBotConfig(): { appId: string; appSecret: string; chatId: string; keyword: string } | null {
-  if (!existsSync(WIKIBOT_ENV_FILE)) {
-    debug('WikiBot env file not found: %s', WIKIBOT_ENV_FILE);
-    return null;
+// 阶段四重构：添加 WorkspaceLoader 类以兼容 index.ts
+export class WorkspaceLoader {
+  private workspaces: WorkspaceConfig[];
+
+  constructor() {
+    this.workspaces = loadWorkspaces();
   }
 
-  const originalEnv = { ...process.env };
-  config({ path: WIKIBOT_ENV_FILE, override: true });
-
-  const appId = process.env.LARK_APP_ID;
-  const appSecret = process.env.LARK_APP_SECRET;
-  const chatId = process.env.LARK_CHAT_ID;
-  const keyword = process.env.LARK_MENTION_KEYWORD;
-
-  process.env = originalEnv;
-
-  if (!appId || !appSecret || !chatId || !keyword) {
-    debug('Invalid WikiBot config');
-    return null;
+  getWorkspaces(): WorkspaceConfig[] {
+    return this.workspaces;
   }
 
-  debug('Loaded WikiBot config: keyword=%s', keyword);
-  return { appId, appSecret, chatId, keyword };
+  findByMention(text: string): WorkspaceConfig | null {
+    return findWorkspaceByMention(this.workspaces, text);
+  }
+
+  getDefault(): WorkspaceConfig | null {
+    return getDefaultWorkspace(this.workspaces);
+  }
 }

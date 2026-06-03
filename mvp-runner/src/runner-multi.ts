@@ -74,19 +74,15 @@ export class MultiTaskRunner {
       this.heartbeatDetector = new HeartbeatDetector(
         this.cdp,
         {
-          layer1Interval: 5000,
-          layer2Interval: 15000,
-          layer3Interval: 30000,
-        },
-        (from: HeartbeatMode, to: HeartbeatMode) => {
-          this.onHeartbeatModeChange(from, to);
+          pollMs: 5000,
+          onModeChange: (from: HeartbeatMode, to: HeartbeatMode) => {
+            this.onHeartbeatModeChange(from, to);
+          },
         }
       );
 
       // 启动心跳检测
-      this.heartbeatDetector.start().catch((err) => {
-        log('Failed to start heartbeat detector: %s', (err as Error).message);
-      });
+      this.heartbeatDetector.start();
 
       log('Heartbeat detector initialized');
     } catch (err) {
