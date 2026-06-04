@@ -100,6 +100,17 @@ async function main() {
     // ========== 7. 启动新 Transport 层 ==========
     const larkTransport = new LarkImTransport((req) => router.dispatch(req));
 
+    // 绑定飞书消息处理器：将 LarkClient 收到的消息转发给 LarkImTransport
+    larkClient.onMessage((inbound) => {
+      larkTransport.handleMessage({
+        text: inbound.text,
+        chatId: inbound.chatId,
+        userId: inbound.senderId,
+        messageId: inbound.messageId,
+      });
+    });
+    console.log('[lark-im] Message handler bound to LarkClient');
+
     // ========== 8. 启动 AAMP Inbound（根据 AAMP_BACKEND 自动选择） ==========
     const aampInbound = createAampTransport();
     if (aampInbound) {
